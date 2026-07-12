@@ -2,10 +2,18 @@
 
 import pytest
 from pytest_httpx import HTTPXMock
+
 from npm_mcp.client import NPMClient
 from npm_mcp.models import (
-    ProxyHost, Certificate, AccessList, NPMConfig,
-    RedirectionHost, Stream, DeadHost, User, Setting, AuditLogEntry,
+    AccessList,
+    Certificate,
+    DeadHost,
+    NPMConfig,
+    ProxyHost,
+    RedirectionHost,
+    Setting,
+    Stream,
+    User,
 )
 
 

@@ -2,10 +2,11 @@
 
 import pytest
 from pytest_httpx import HTTPXMock
+
 from npm_mcp.client import (
+    NPMAuthenticationError,
     NPMClient,
     NPMConfigError,
-    NPMAuthenticationError,
     NPMNetworkError,
     create_client_from_env,
 )

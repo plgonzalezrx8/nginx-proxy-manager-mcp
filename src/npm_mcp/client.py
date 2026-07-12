@@ -2,11 +2,21 @@
 
 import os
 import re
-from typing import Optional, List
+from urllib.parse import urlsplit
+
 import httpx
+
 from .models import (
-    ProxyHost, Certificate, AccessList, RedirectionHost,
-    Stream, DeadHost, User, Setting, AuditLogEntry, NPMConfig,
+    AccessList,
+    AuditLogEntry,
+    Certificate,
+    DeadHost,
+    NPMConfig,
+    ProxyHost,
+    RedirectionHost,
+    Setting,
+    Stream,
+    User,
 )
 
 
@@ -52,7 +62,7 @@ class NPMClient:
     def __init__(self, config: NPMConfig):
         self.config = config
         self.base_url = config.url.rstrip("/") if config.url else ""
-        self._token: Optional[str] = None
+        self._token: str | None = None
         self._client = httpx.AsyncClient(timeout=30.0, follow_redirects=False)
         self._validate_config()
 
@@ -63,6 +73,35 @@ class NPMClient:
             raise NPMConfigError("NPM_EMAIL is required but not set")
         if not self.config.password.get_secret_value():
             raise NPMConfigError("NPM_PASSWORD is required but not set")
+        parsed = urlsplit(self.config.url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise NPMConfigError("NPM_URL must be an absolute http or https URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise NPMConfigError("NPM_URL must not contain embedded credentials")
+
+    async def get_system_health(self) -> dict:
+        response = await self._request("GET", "/api/")
+        data = response.json()
+        version = data.get("version") or data.get("data", {}).get("version")
+        if not version:
+            raise NPMNetworkError("Authenticated NPM API response did not include a version")
+        if isinstance(version, dict):
+            try:
+                observed = ".".join(str(version[key]) for key in ("major", "minor", "revision"))
+            except KeyError as exc:
+                raise NPMNetworkError("NPM API returned an incomplete version object") from exc
+        else:
+            observed = str(version)
+        if observed != "2.15.1":
+            raise NPMNetworkError(
+                f"Expected NPM 2.15.1 but authenticated API reported {observed}"
+            )
+        return {
+            "status": "ok",
+            "authenticated": True,
+            "version": observed,
+            "target_version": "2.15.1",
+        }
 
     async def _get_token(self) -> str:
         if self._token:
@@ -131,7 +170,7 @@ class NPMClient:
         except httpx.TimeoutException as e:
             raise NPMNetworkError("Request to NPM timed out") from e
 
-    async def list_proxy_hosts(self) -> List[ProxyHost]:
+    async def list_proxy_hosts(self) -> list[ProxyHost]:
         response = await self._request("GET", "/api/nginx/proxy-hosts")
         return [ProxyHost(**host) for host in response.json()]
 
@@ -169,7 +208,7 @@ class NPMClient:
         host_id = _validate_int_id(host_id, "host_id")
         await self._request("POST", f"/api/nginx/proxy-hosts/{host_id}/disable")
 
-    async def list_certificates(self) -> List[Certificate]:
+    async def list_certificates(self) -> list[Certificate]:
         response = await self._request("GET", "/api/nginx/certificates")
         return [Certificate(**cert) for cert in response.json()]
 
@@ -199,13 +238,13 @@ class NPMClient:
         response = await self._request("GET", "/api/nginx/certificates/dns-providers")
         return response.json()
 
-    async def test_http_challenge(self, domains: List[str]) -> dict:
+    async def test_http_challenge(self, domains: list[str]) -> dict:
         response = await self._request(
             "POST", "/api/nginx/certificates/test-http", json={"domains": domains}
         )
         return response.json()
 
-    async def list_access_lists(self) -> List[AccessList]:
+    async def list_access_lists(self) -> list[AccessList]:
         response = await self._request("GET", "/api/nginx/access-lists")
         return [AccessList(**al) for al in response.json()]
 
@@ -235,7 +274,7 @@ class NPMClient:
         access_list_id = _validate_int_id(access_list_id, "access_list_id")
         await self._request("DELETE", f"/api/nginx/access-lists/{access_list_id}")
 
-    async def list_redirection_hosts(self) -> List[RedirectionHost]:
+    async def list_redirection_hosts(self) -> list[RedirectionHost]:
         response = await self._request("GET", "/api/nginx/redirection-hosts")
         return [RedirectionHost(**h) for h in response.json()]
 
@@ -271,7 +310,7 @@ class NPMClient:
         host_id = _validate_int_id(host_id, "host_id")
         await self._request("POST", f"/api/nginx/redirection-hosts/{host_id}/disable")
 
-    async def list_streams(self) -> List[Stream]:
+    async def list_streams(self) -> list[Stream]:
         response = await self._request("GET", "/api/nginx/streams")
         return [Stream(**s) for s in response.json()]
 
@@ -307,7 +346,7 @@ class NPMClient:
         stream_id = _validate_int_id(stream_id, "stream_id")
         await self._request("POST", f"/api/nginx/streams/{stream_id}/disable")
 
-    async def list_dead_hosts(self) -> List[DeadHost]:
+    async def list_dead_hosts(self) -> list[DeadHost]:
         response = await self._request("GET", "/api/nginx/dead-hosts")
         return [DeadHost(**h) for h in response.json()]
 
@@ -343,7 +382,7 @@ class NPMClient:
         host_id = _validate_int_id(host_id, "host_id")
         await self._request("POST", f"/api/nginx/dead-hosts/{host_id}/disable")
 
-    async def list_users(self) -> List[User]:
+    async def list_users(self) -> list[User]:
         response = await self._request("GET", "/api/users")
         return [User(**u) for u in response.json()]
 
@@ -371,7 +410,7 @@ class NPMClient:
         user_id = _validate_int_id(user_id, "user_id")
         await self._request("DELETE", f"/api/users/{user_id}")
 
-    async def list_settings(self) -> List[Setting]:
+    async def list_settings(self) -> list[Setting]:
         response = await self._request("GET", "/api/settings")
         return [Setting(**s) for s in response.json()]
 
@@ -388,7 +427,7 @@ class NPMClient:
         )
         return Setting(**response.json())
 
-    async def list_audit_log(self) -> List[AuditLogEntry]:
+    async def list_audit_log(self) -> list[AuditLogEntry]:
         response = await self._request("GET", "/api/audit-log")
         return [AuditLogEntry(**e) for e in response.json()]
 

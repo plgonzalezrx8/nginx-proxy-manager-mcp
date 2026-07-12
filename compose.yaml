@@ -1,0 +1,35 @@
+services:
+  npm-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "192.168.1.248:8005:8005"
+    environment:
+      NPM_URL: "http://192.168.1.15:81"
+      NPM_EMAIL: "[REPLACE-NPM-EMAIL]"
+      NPM_PASSWORD: "[REPLACE-NPM-PASSWORD]"
+      NPM_MCP_TRANSPORT: "streamable-http"
+      NPM_MCP_HOST: "0.0.0.0"
+      NPM_MCP_PORT: "8005"
+      NPM_MCP_PATH: "/mcp"
+      NPM_MCP_OPERATIONS_DIR: "/data/operations"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - npm-mcp-operations:/data/operations
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/healthz', timeout=2)"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  npm-mcp-operations:

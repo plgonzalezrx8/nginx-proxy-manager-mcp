@@ -1,0 +1,10 @@
+.git
+.venv
+.pytest_cache
+.ruff_cache
+htmlcov
+.coverage
+__pycache__
+*.pyc
+compose.override.y*ml
+.env*
