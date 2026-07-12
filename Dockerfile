@@ -1,12 +1,12 @@
-FROM ghcr.io/astral-sh/uv:0.8.3 AS uv
-FROM python:3.12.13-slim-bookworm AS builder
+FROM ghcr.io/astral-sh/uv:0.8.3@sha256:ef11ed817e6a5385c02cd49fdcc99c23d02426088252a8eace6b6e6a2a511f36 AS uv
+FROM python:3.12.13-slim-bookworm@sha256:8a7e7cc04fd3e2bd787f7f24e22d5d119aa590d429b50c95dfe12b3abe52f48b AS builder
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable
 
-FROM python:3.12.13-slim-bookworm
+FROM python:3.12.13-slim-bookworm@sha256:8a7e7cc04fd3e2bd787f7f24e22d5d119aa590d429b50c95dfe12b3abe52f48b
 RUN groupadd --system --gid 10001 npm-mcp && useradd --system --uid 10001 --gid npm-mcp --home /app npm-mcp
 WORKDIR /app
 COPY --from=builder --chown=npm-mcp:npm-mcp /app/.venv /app/.venv

@@ -440,8 +440,16 @@ class NPMClient:
 
 
 def create_client_from_env() -> NPMClient:
+    url = os.getenv("NPM_URL", "")
+    allow_insecure = os.getenv("NPM_ALLOW_INSECURE_HTTP", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    if urlsplit(url).scheme == "http" and not allow_insecure:
+        raise NPMConfigError(
+            "Plain HTTP NPM_URL requires explicit NPM_ALLOW_INSECURE_HTTP=true"
+        )
     config = NPMConfig(
-        url=os.getenv("NPM_URL", ""),
+        url=url,
         email=os.getenv("NPM_EMAIL", ""),
         password=os.getenv("NPM_PASSWORD", ""),
     )

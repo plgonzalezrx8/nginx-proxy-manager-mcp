@@ -8,6 +8,8 @@ services:
       - "192.168.1.248:8005:8005"
     environment:
       NPM_URL: "http://192.168.1.15:81"
+      # Explicit opt-in for the fixed private-LAN NPM management endpoint.
+      NPM_ALLOW_INSECURE_HTTP: "true"
       NPM_EMAIL: "[REPLACE-NPM-EMAIL]"
       NPM_PASSWORD: "[REPLACE-NPM-PASSWORD]"
       NPM_MCP_TRANSPORT: "streamable-http"
@@ -16,6 +18,9 @@ services:
       NPM_MCP_PATH: "/mcp"
       NPM_MCP_OPERATIONS_DIR: "/data/operations"
     read_only: true
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: "1.0"
     tmpfs:
       - /tmp:size=16m,mode=1777
     cap_drop:

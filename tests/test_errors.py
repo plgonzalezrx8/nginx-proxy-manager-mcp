@@ -99,6 +99,7 @@ async def test_env_client_creation(monkeypatch):
     monkeypatch.setenv("NPM_URL", "http://npm.local:81")
     monkeypatch.setenv("NPM_EMAIL", "admin@example.com")
     monkeypatch.setenv("NPM_PASSWORD", "changeme")
+    monkeypatch.setenv("NPM_ALLOW_INSECURE_HTTP", "true")
 
     client = create_client_from_env()
     assert client.config.url == "http://npm.local:81"
@@ -176,3 +177,12 @@ async def test_request_timeout_error(httpx_mock: HTTPXMock):
 
     with pytest.raises(NPMNetworkError, match="Request to NPM timed out"):
         await client.list_proxy_hosts()
+
+def test_env_client_rejects_plain_http_without_explicit_opt_in(monkeypatch):
+    monkeypatch.setenv("NPM_URL", "http://npm.local:81")
+    monkeypatch.setenv("NPM_EMAIL", "admin@example.com")
+    monkeypatch.setenv("NPM_PASSWORD", "changeme")
+    monkeypatch.delenv("NPM_ALLOW_INSECURE_HTTP", raising=False)
+
+    with pytest.raises(NPMConfigError, match="NPM_ALLOW_INSECURE_HTTP=true"):
+        create_client_from_env()

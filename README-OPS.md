@@ -16,8 +16,9 @@ layer, and treat anyone able to call `/mcp` as authorized for every allowlisted 
 ## Deploy (operator-run only)
 
 1. Copy this checkout to mcp-behemoth and review `compose.yaml`.
-2. Verify the preconfigured NPM URL `http://192.168.1.15:81`, then replace the two
-   credential placeholders with a dedicated NPM automation account. Do not commit the
+2. Verify the preconfigured private-LAN NPM URL `http://192.168.1.15:81` and its
+   explicit `NPM_ALLOW_INSECURE_HTTP=true` opt-in, then replace the two credential
+   placeholders with a dedicated NPM automation account. Do not commit the
    credential-bearing Compose file after replacement.
 3. Run `docker compose build --pull` and `docker compose up -d` on mcp-behemoth.
 4. Verify `curl --fail http://192.168.1.248:8005/healthz` returns `{"status":"ok"}`.
