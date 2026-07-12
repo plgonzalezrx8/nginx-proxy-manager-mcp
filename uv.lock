@@ -454,7 +454,7 @@ wheels = [
 
 [[package]]
 name = "nginx-proxy-manager-mcp"
-version = "0.1.0"
+version = "2.15.1+blueforce.1"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

@@ -1,547 +1,287 @@
-"""MCP server for Nginx Proxy Manager."""
+"""Restricted FastMCP surface for Nginx Proxy Manager."""
 
 import asyncio
 import json
+import os
+import re
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
-from mcp.server import Server
-from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent
-from .client import create_client_from_env, NPMClient
-from .models import (
-    ProxyHost, Certificate, AccessList, RedirectionHost,
-    Stream, DeadHost, User, Setting, AuditLogEntry,
-)
+
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from .client import NPMClient, create_client_from_env
+from .models import ProxyHost
+
+TOOL_ALLOWLIST = {
+    "get_system_health", "list_proxy_hosts", "get_proxy_host",
+    "list_certificates", "get_certificate", "list_access_lists",
+    "get_access_list", "list_audit_log", "get_host_report",
+    "create_proxy_host", "update_proxy_host", "enable_proxy_host",
+    "disable_proxy_host",
+}
+REDACTED = "[REDACTED]"
+_SENSITIVE = re.compile(r"password|secret|token|credential|authorization", re.I)
+_client: NPMClient | None = None
 
 
-app = Server("nginx-proxy-manager")
-npm_client: NPMClient | None = None
+@dataclass(frozen=True)
+class RuntimeSettings:
+    transport: str
+    host: str
+    port: int
+    path: str
 
 
-def _id_schema(name: str, desc: str) -> dict:
-    return {
-        "type": "object",
-        "properties": {name: {"type": "integer", "description": desc}},
-        "required": [name],
-    }
-
-
-def _empty_schema() -> dict:
-    return {"type": "object", "properties": {}}
-
-
-@app.list_tools()
-async def list_tools() -> list[Tool]:
-    return [
-        # --- Proxy Hosts ---
-        Tool(name="list_proxy_hosts", description="List all proxy hosts configured in NPM", inputSchema=_empty_schema()),
-        Tool(name="get_proxy_host", description="Get details of a specific proxy host by ID", inputSchema=_id_schema("host_id", "The ID of the proxy host")),
-        Tool(
-            name="create_proxy_host",
-            description="Create a new proxy host",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "domain_names": {"type": "array", "items": {"type": "string"}, "description": "List of domain names"},
-                    "forward_scheme": {"type": "string", "enum": ["http", "https"], "default": "http"},
-                    "forward_host": {"type": "string", "description": "IP or hostname to forward to"},
-                    "forward_port": {"type": "integer", "description": "Port to forward to"},
-                    "certificate_id": {"type": "integer", "description": "SSL certificate ID"},
-                    "ssl_forced": {"type": "boolean", "default": False},
-                    "block_exploits": {"type": "boolean", "default": True},
-                    "advanced_config": {"type": "string", "default": ""},
-                },
-                "required": ["domain_names", "forward_host", "forward_port"],
-            },
-        ),
-        Tool(
-            name="update_proxy_host",
-            description="Update an existing proxy host",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "host_id": {"type": "integer", "description": "The ID of the proxy host to update"},
-                    "domain_names": {"type": "array", "items": {"type": "string"}},
-                    "forward_scheme": {"type": "string", "enum": ["http", "https"]},
-                    "forward_host": {"type": "string"},
-                    "forward_port": {"type": "integer"},
-                    "certificate_id": {"type": "integer"},
-                    "ssl_forced": {"type": "boolean"},
-                    "block_exploits": {"type": "boolean"},
-                    "advanced_config": {"type": "string"},
-                },
-                "required": ["host_id"],
-            },
-        ),
-        Tool(name="delete_proxy_host", description="Delete a proxy host by ID", inputSchema=_id_schema("host_id", "The ID of the proxy host to delete")),
-        Tool(name="enable_proxy_host", description="Enable a proxy host", inputSchema=_id_schema("host_id", "The ID of the proxy host to enable")),
-        Tool(name="disable_proxy_host", description="Disable a proxy host", inputSchema=_id_schema("host_id", "The ID of the proxy host to disable")),
-
-        # --- Redirection Hosts ---
-        Tool(name="list_redirection_hosts", description="List all redirection hosts", inputSchema=_empty_schema()),
-        Tool(name="get_redirection_host", description="Get a specific redirection host by ID", inputSchema=_id_schema("host_id", "The ID of the redirection host")),
-        Tool(
-            name="create_redirection_host",
-            description="Create a new redirection host (HTTP redirect)",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "domain_names": {"type": "array", "items": {"type": "string"}, "description": "List of domain names"},
-                    "forward_scheme": {"type": "string", "enum": ["auto", "http", "https"], "default": "auto"},
-                    "forward_http_code": {"type": "integer", "description": "HTTP redirect code (301, 302, etc.)", "enum": [300, 301, 302, 303, 304, 305, 307, 308]},
-                    "forward_domain_name": {"type": "string", "description": "Domain to redirect to"},
-                    "preserve_path": {"type": "boolean", "default": False},
-                    "certificate_id": {"type": "integer"},
-                    "ssl_forced": {"type": "boolean", "default": False},
-                    "block_exploits": {"type": "boolean", "default": True},
-                    "advanced_config": {"type": "string", "default": ""},
-                },
-                "required": ["domain_names", "forward_http_code", "forward_domain_name"],
-            },
-        ),
-        Tool(
-            name="update_redirection_host",
-            description="Update an existing redirection host",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "host_id": {"type": "integer", "description": "The ID of the redirection host to update"},
-                    "domain_names": {"type": "array", "items": {"type": "string"}},
-                    "forward_scheme": {"type": "string", "enum": ["auto", "http", "https"]},
-                    "forward_http_code": {"type": "integer"},
-                    "forward_domain_name": {"type": "string"},
-                    "preserve_path": {"type": "boolean"},
-                    "certificate_id": {"type": "integer"},
-                    "ssl_forced": {"type": "boolean"},
-                    "block_exploits": {"type": "boolean"},
-                    "advanced_config": {"type": "string"},
-                },
-                "required": ["host_id"],
-            },
-        ),
-        Tool(name="delete_redirection_host", description="Delete a redirection host by ID", inputSchema=_id_schema("host_id", "The ID of the redirection host to delete")),
-        Tool(name="enable_redirection_host", description="Enable a redirection host", inputSchema=_id_schema("host_id", "The ID of the redirection host to enable")),
-        Tool(name="disable_redirection_host", description="Disable a redirection host", inputSchema=_id_schema("host_id", "The ID of the redirection host to disable")),
-
-        # --- Streams ---
-        Tool(name="list_streams", description="List all TCP/UDP stream proxies", inputSchema=_empty_schema()),
-        Tool(name="get_stream", description="Get a specific stream by ID", inputSchema=_id_schema("stream_id", "The ID of the stream")),
-        Tool(
-            name="create_stream",
-            description="Create a new TCP/UDP stream proxy",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "incoming_port": {"type": "integer", "description": "Port to listen on (1-65535)"},
-                    "forwarding_host": {"type": "string", "description": "Host to forward to"},
-                    "forwarding_port": {"type": "integer", "description": "Port to forward to (1-65535)"},
-                    "tcp_forwarding": {"type": "boolean", "default": True},
-                    "udp_forwarding": {"type": "boolean", "default": False},
-                    "certificate_id": {"type": "integer"},
-                },
-                "required": ["incoming_port", "forwarding_host", "forwarding_port"],
-            },
-        ),
-        Tool(
-            name="update_stream",
-            description="Update an existing stream",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "stream_id": {"type": "integer", "description": "The ID of the stream to update"},
-                    "incoming_port": {"type": "integer"},
-                    "forwarding_host": {"type": "string"},
-                    "forwarding_port": {"type": "integer"},
-                    "tcp_forwarding": {"type": "boolean"},
-                    "udp_forwarding": {"type": "boolean"},
-                    "certificate_id": {"type": "integer"},
-                },
-                "required": ["stream_id"],
-            },
-        ),
-        Tool(name="delete_stream", description="Delete a stream by ID", inputSchema=_id_schema("stream_id", "The ID of the stream to delete")),
-        Tool(name="enable_stream", description="Enable a stream", inputSchema=_id_schema("stream_id", "The ID of the stream to enable")),
-        Tool(name="disable_stream", description="Disable a stream", inputSchema=_id_schema("stream_id", "The ID of the stream to disable")),
-
-        # --- Dead Hosts (404) ---
-        Tool(name="list_dead_hosts", description="List all 404 dead hosts", inputSchema=_empty_schema()),
-        Tool(name="get_dead_host", description="Get a specific dead host by ID", inputSchema=_id_schema("host_id", "The ID of the dead host")),
-        Tool(
-            name="create_dead_host",
-            description="Create a new 404 dead host",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "domain_names": {"type": "array", "items": {"type": "string"}, "description": "List of domain names"},
-                    "certificate_id": {"type": "integer"},
-                    "ssl_forced": {"type": "boolean", "default": False},
-                    "hsts_enabled": {"type": "boolean", "default": False},
-                    "hsts_subdomains": {"type": "boolean", "default": False},
-                    "http2_support": {"type": "boolean", "default": False},
-                    "advanced_config": {"type": "string", "default": ""},
-                },
-                "required": ["domain_names"],
-            },
-        ),
-        Tool(
-            name="update_dead_host",
-            description="Update an existing dead host",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "host_id": {"type": "integer", "description": "The ID of the dead host to update"},
-                    "domain_names": {"type": "array", "items": {"type": "string"}},
-                    "certificate_id": {"type": "integer"},
-                    "ssl_forced": {"type": "boolean"},
-                    "hsts_enabled": {"type": "boolean"},
-                    "hsts_subdomains": {"type": "boolean"},
-                    "http2_support": {"type": "boolean"},
-                    "advanced_config": {"type": "string"},
-                },
-                "required": ["host_id"],
-            },
-        ),
-        Tool(name="delete_dead_host", description="Delete a dead host by ID", inputSchema=_id_schema("host_id", "The ID of the dead host to delete")),
-        Tool(name="enable_dead_host", description="Enable a dead host", inputSchema=_id_schema("host_id", "The ID of the dead host to enable")),
-        Tool(name="disable_dead_host", description="Disable a dead host", inputSchema=_id_schema("host_id", "The ID of the dead host to disable")),
-
-        # --- Certificates ---
-        Tool(name="list_certificates", description="List all SSL certificates in NPM", inputSchema=_empty_schema()),
-        Tool(name="get_certificate", description="Get a specific SSL certificate by ID", inputSchema=_id_schema("certificate_id", "The ID of the certificate")),
-        Tool(
-            name="request_certificate",
-            description="Request a new Let's Encrypt SSL certificate",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "domain_names": {"type": "array", "items": {"type": "string"}, "description": "List of domains for the certificate"},
-                    "nice_name": {"type": "string", "description": "Friendly name for the certificate"},
-                },
-                "required": ["domain_names", "nice_name"],
-            },
-        ),
-        Tool(name="delete_certificate", description="Delete an SSL certificate by ID", inputSchema=_id_schema("certificate_id", "The ID of the certificate to delete")),
-        Tool(name="renew_certificate", description="Renew a Let's Encrypt certificate", inputSchema=_id_schema("certificate_id", "The ID of the certificate to renew")),
-        Tool(name="list_dns_providers", description="List supported DNS providers for DNS challenge certificates", inputSchema=_empty_schema()),
-        Tool(
-            name="test_http_challenge",
-            description="Test if domains are reachable for HTTP-01 ACME challenge",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "domains": {"type": "array", "items": {"type": "string"}, "description": "List of domains to test"},
-                },
-                "required": ["domains"],
-            },
-        ),
-
-        # --- Access Lists ---
-        Tool(name="list_access_lists", description="List all access lists (basic auth, IP restrictions)", inputSchema=_empty_schema()),
-        Tool(name="get_access_list", description="Get a specific access list by ID", inputSchema=_id_schema("access_list_id", "The ID of the access list")),
-        Tool(
-            name="create_access_list",
-            description="Create a new access list",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "Name of the access list"},
-                    "satisfy_any": {"type": "boolean", "default": False},
-                    "pass_auth": {"type": "boolean", "default": True},
-                },
-                "required": ["name"],
-            },
-        ),
-        Tool(
-            name="update_access_list",
-            description="Update an existing access list",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "access_list_id": {"type": "integer"},
-                    "name": {"type": "string"},
-                    "satisfy_any": {"type": "boolean"},
-                    "pass_auth": {"type": "boolean"},
-                },
-                "required": ["access_list_id"],
-            },
-        ),
-        Tool(name="delete_access_list", description="Delete an access list by ID", inputSchema=_id_schema("access_list_id", "The ID of the access list to delete")),
-
-        # --- Users ---
-        Tool(name="list_users", description="List all NPM users", inputSchema=_empty_schema()),
-        Tool(name="get_user", description="Get a specific user by ID", inputSchema=_id_schema("user_id", "The ID of the user")),
-        Tool(
-            name="create_user",
-            description="Create a new NPM user",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "Full name"},
-                    "nickname": {"type": "string", "default": ""},
-                    "email": {"type": "string", "description": "Email address"},
-                    "roles": {"type": "array", "items": {"type": "string"}, "description": "Roles (e.g. admin)"},
-                    "is_disabled": {"type": "boolean", "default": False},
-                },
-                "required": ["name", "email"],
-            },
-        ),
-        Tool(
-            name="update_user",
-            description="Update an existing NPM user",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "user_id": {"type": "integer", "description": "The ID of the user to update"},
-                    "name": {"type": "string"},
-                    "nickname": {"type": "string"},
-                    "email": {"type": "string"},
-                    "roles": {"type": "array", "items": {"type": "string"}},
-                    "is_disabled": {"type": "boolean"},
-                },
-                "required": ["user_id"],
-            },
-        ),
-        Tool(name="delete_user", description="Delete a user by ID", inputSchema=_id_schema("user_id", "The ID of the user to delete")),
-
-        # --- Settings ---
-        Tool(name="list_settings", description="List all NPM settings", inputSchema=_empty_schema()),
-        Tool(
-            name="get_setting",
-            description="Get a specific setting by ID",
-            inputSchema={
-                "type": "object",
-                "properties": {"setting_id": {"type": "string", "description": "The setting ID (e.g. 'default-site')"}},
-                "required": ["setting_id"],
-            },
-        ),
-        Tool(
-            name="update_setting",
-            description="Update a setting",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "setting_id": {"type": "string", "description": "The setting ID"},
-                    "value": {"type": "string", "description": "Setting value"},
-                    "meta": {"type": "object", "description": "Setting metadata"},
-                },
-                "required": ["setting_id"],
-            },
-        ),
-
-        # --- Audit Log ---
-        Tool(name="list_audit_log", description="List recent audit log entries", inputSchema=_empty_schema()),
-
-        # --- Reports ---
-        Tool(name="get_host_report", description="Get host count report (proxy, redirection, stream, dead)", inputSchema=_empty_schema()),
-    ]
-
-
-def _json_response(data: Any) -> list[TextContent]:
-    return [TextContent(type="text", text=json.dumps(data, indent=2))]
-
-
-def _model_response(obj: Any) -> list[TextContent]:
-    return _json_response(obj.model_dump())
-
-
-def _list_response(items: list) -> list[TextContent]:
-    return _json_response([item.model_dump() for item in items])
-
-
-def _msg_response(msg: str) -> list[TextContent]:
-    return [TextContent(type="text", text=msg)]
-
-
-@app.call_tool()
-async def call_tool(name: str, arguments: Any) -> list[TextContent]:
-    global npm_client
-    if npm_client is None:
-        npm_client = create_client_from_env()
-
+def runtime_settings() -> RuntimeSettings:
+    transport = os.getenv("NPM_MCP_TRANSPORT", "stdio").lower()
+    if transport not in {"stdio", "streamable-http"}:
+        raise ValueError("NPM_MCP_TRANSPORT must be stdio or streamable-http")
     try:
-        # --- Proxy Hosts ---
-        if name == "list_proxy_hosts":
-            return _list_response(await npm_client.list_proxy_hosts())
-        elif name == "get_proxy_host":
-            return _model_response(await npm_client.get_proxy_host(arguments["host_id"]))
-        elif name == "create_proxy_host":
-            return _model_response(await npm_client.create_proxy_host(ProxyHost(**arguments)))
-        elif name == "update_proxy_host":
-            args = dict(arguments)
-            host_id = args.pop("host_id")
-            current = await npm_client.get_proxy_host(host_id)
-            updated_data = current.model_dump()
-            updated_data.update(args)
-            return _model_response(await npm_client.update_proxy_host(host_id, ProxyHost(**updated_data)))
-        elif name == "delete_proxy_host":
-            await npm_client.delete_proxy_host(arguments["host_id"])
-            return _msg_response("Proxy host deleted successfully")
-        elif name == "enable_proxy_host":
-            await npm_client.enable_proxy_host(arguments["host_id"])
-            return _msg_response("Proxy host enabled successfully")
-        elif name == "disable_proxy_host":
-            await npm_client.disable_proxy_host(arguments["host_id"])
-            return _msg_response("Proxy host disabled successfully")
-
-        # --- Redirection Hosts ---
-        elif name == "list_redirection_hosts":
-            return _list_response(await npm_client.list_redirection_hosts())
-        elif name == "get_redirection_host":
-            return _model_response(await npm_client.get_redirection_host(arguments["host_id"]))
-        elif name == "create_redirection_host":
-            return _model_response(await npm_client.create_redirection_host(RedirectionHost(**arguments)))
-        elif name == "update_redirection_host":
-            args = dict(arguments)
-            host_id = args.pop("host_id")
-            current = await npm_client.get_redirection_host(host_id)
-            updated_data = current.model_dump()
-            updated_data.update(args)
-            return _model_response(await npm_client.update_redirection_host(host_id, RedirectionHost(**updated_data)))
-        elif name == "delete_redirection_host":
-            await npm_client.delete_redirection_host(arguments["host_id"])
-            return _msg_response("Redirection host deleted successfully")
-        elif name == "enable_redirection_host":
-            await npm_client.enable_redirection_host(arguments["host_id"])
-            return _msg_response("Redirection host enabled successfully")
-        elif name == "disable_redirection_host":
-            await npm_client.disable_redirection_host(arguments["host_id"])
-            return _msg_response("Redirection host disabled successfully")
-
-        # --- Streams ---
-        elif name == "list_streams":
-            return _list_response(await npm_client.list_streams())
-        elif name == "get_stream":
-            return _model_response(await npm_client.get_stream(arguments["stream_id"]))
-        elif name == "create_stream":
-            return _model_response(await npm_client.create_stream(Stream(**arguments)))
-        elif name == "update_stream":
-            args = dict(arguments)
-            stream_id = args.pop("stream_id")
-            current = await npm_client.get_stream(stream_id)
-            updated_data = current.model_dump()
-            updated_data.update(args)
-            return _model_response(await npm_client.update_stream(stream_id, Stream(**updated_data)))
-        elif name == "delete_stream":
-            await npm_client.delete_stream(arguments["stream_id"])
-            return _msg_response("Stream deleted successfully")
-        elif name == "enable_stream":
-            await npm_client.enable_stream(arguments["stream_id"])
-            return _msg_response("Stream enabled successfully")
-        elif name == "disable_stream":
-            await npm_client.disable_stream(arguments["stream_id"])
-            return _msg_response("Stream disabled successfully")
-
-        # --- Dead Hosts ---
-        elif name == "list_dead_hosts":
-            return _list_response(await npm_client.list_dead_hosts())
-        elif name == "get_dead_host":
-            return _model_response(await npm_client.get_dead_host(arguments["host_id"]))
-        elif name == "create_dead_host":
-            return _model_response(await npm_client.create_dead_host(DeadHost(**arguments)))
-        elif name == "update_dead_host":
-            args = dict(arguments)
-            host_id = args.pop("host_id")
-            current = await npm_client.get_dead_host(host_id)
-            updated_data = current.model_dump()
-            updated_data.update(args)
-            return _model_response(await npm_client.update_dead_host(host_id, DeadHost(**updated_data)))
-        elif name == "delete_dead_host":
-            await npm_client.delete_dead_host(arguments["host_id"])
-            return _msg_response("Dead host deleted successfully")
-        elif name == "enable_dead_host":
-            await npm_client.enable_dead_host(arguments["host_id"])
-            return _msg_response("Dead host enabled successfully")
-        elif name == "disable_dead_host":
-            await npm_client.disable_dead_host(arguments["host_id"])
-            return _msg_response("Dead host disabled successfully")
-
-        # --- Certificates ---
-        elif name == "list_certificates":
-            return _list_response(await npm_client.list_certificates())
-        elif name == "get_certificate":
-            return _model_response(await npm_client.get_certificate(arguments["certificate_id"]))
-        elif name == "request_certificate":
-            return _model_response(await npm_client.request_certificate(Certificate(**arguments)))
-        elif name == "delete_certificate":
-            await npm_client.delete_certificate(arguments["certificate_id"])
-            return _msg_response("Certificate deleted successfully")
-        elif name == "renew_certificate":
-            return _model_response(await npm_client.renew_certificate(arguments["certificate_id"]))
-        elif name == "list_dns_providers":
-            return _json_response(await npm_client.list_dns_providers())
-        elif name == "test_http_challenge":
-            return _json_response(await npm_client.test_http_challenge(arguments["domains"]))
-
-        # --- Access Lists ---
-        elif name == "list_access_lists":
-            return _list_response(await npm_client.list_access_lists())
-        elif name == "get_access_list":
-            return _model_response(await npm_client.get_access_list(arguments["access_list_id"]))
-        elif name == "create_access_list":
-            return _model_response(await npm_client.create_access_list(AccessList(**arguments)))
-        elif name == "update_access_list":
-            args = dict(arguments)
-            access_list_id = args.pop("access_list_id")
-            current = await npm_client.get_access_list(access_list_id)
-            updated_data = current.model_dump()
-            updated_data.update(args)
-            return _model_response(await npm_client.update_access_list(access_list_id, AccessList(**updated_data)))
-        elif name == "delete_access_list":
-            await npm_client.delete_access_list(arguments["access_list_id"])
-            return _msg_response("Access list deleted successfully")
-
-        # --- Users ---
-        elif name == "list_users":
-            return _list_response(await npm_client.list_users())
-        elif name == "get_user":
-            return _model_response(await npm_client.get_user(arguments["user_id"]))
-        elif name == "create_user":
-            return _model_response(await npm_client.create_user(User(**arguments)))
-        elif name == "update_user":
-            args = dict(arguments)
-            user_id = args.pop("user_id")
-            current = await npm_client.get_user(user_id)
-            updated_data = current.model_dump()
-            updated_data.update(args)
-            return _model_response(await npm_client.update_user(user_id, User(**updated_data)))
-        elif name == "delete_user":
-            await npm_client.delete_user(arguments["user_id"])
-            return _msg_response("User deleted successfully")
-
-        # --- Settings ---
-        elif name == "list_settings":
-            return _list_response(await npm_client.list_settings())
-        elif name == "get_setting":
-            return _model_response(await npm_client.get_setting(arguments["setting_id"]))
-        elif name == "update_setting":
-            args = dict(arguments)
-            setting_id = args.pop("setting_id")
-            current = await npm_client.get_setting(setting_id)
-            updated_data = current.model_dump()
-            updated_data.update(args)
-            return _model_response(await npm_client.update_setting(setting_id, Setting(**updated_data)))
-
-        # --- Audit Log ---
-        elif name == "list_audit_log":
-            return _list_response(await npm_client.list_audit_log())
-
-        # --- Reports ---
-        elif name == "get_host_report":
-            return _json_response(await npm_client.get_host_report())
-
-        else:
-            raise ValueError(f"Unknown tool: {name}")
-
-    except Exception as e:
-        return [TextContent(type="text", text=f"Error: {str(e)}")]
+        port = int(os.getenv("NPM_MCP_PORT", "8000"))
+    except ValueError as exc:
+        raise ValueError("NPM_MCP_PORT must be an integer") from exc
+    path = os.getenv("NPM_MCP_PATH", "/mcp")
+    if not path.startswith("/"):
+        raise ValueError("NPM_MCP_PATH must start with /")
+    return RuntimeSettings(transport, os.getenv("NPM_MCP_HOST", "127.0.0.1"), port, path)
 
 
-async def async_main():
-    async with stdio_server() as (read_stream, write_stream):
-        await app.run(read_stream, write_stream, app.create_initialization_options())
+def redact(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        value = value.model_dump()
+    if isinstance(value, dict):
+        return {str(k): REDACTED if _SENSITIVE.search(str(k)) else redact(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact(v) for v in value]
+    return value
 
 
-def main():
-    asyncio.run(async_main())
+def get_client() -> NPMClient:
+    global _client
+    if _client is None:
+        _client = create_client_from_env()
+    return _client
+
+
+async def close_client() -> None:
+    global _client
+    if _client is not None:
+        await _client.close()
+        _client = None
+
+
+def _make_server(settings: RuntimeSettings) -> FastMCP:
+    return FastMCP(
+        "nginx-proxy-manager",
+        host=settings.host,
+        port=settings.port,
+        streamable_http_path=settings.path,
+        stateless_http=True,
+    )
+
+
+_settings = runtime_settings()
+mcp = _make_server(_settings)
+app = mcp  # compatibility for importers
+
+
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(_request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok"})
+
+
+def _clean(value: Any) -> Any:
+    return redact(value)
+
+
+def _normalized_domains(domains: list[str]) -> set[str]:
+    return {domain.strip().lower().rstrip(".") for domain in domains}
+
+
+def _require_confirm(confirm: bool) -> None:
+    if confirm is not True:
+        raise ValueError("This write requires confirm=true")
+
+
+def _record(operation: str, arguments: dict[str, Any], pre_change: Any) -> str:
+    directory = Path(os.getenv("NPM_MCP_OPERATIONS_DIR", "/data/operations"))
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    now = datetime.now(timezone.utc)
+    path = directory / f"{now.strftime('%Y%m%dT%H%M%S.%fZ')}-{operation}.json"
+    payload = {
+        "timestamp": now.isoformat(), "operation": operation,
+        "arguments": redact(arguments), "pre_change": redact(pre_change),
+    }
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2, default=str)
+        stream.write("\n")
+    return str(path)
+
+
+def _host_kwargs(**values: Any) -> dict[str, Any]:
+    return {key: value for key, value in values.items() if value is not None}
+
+
+@mcp.tool()
+async def get_system_health() -> dict[str, Any]:
+    """Verify authenticated NPM API access and report its version."""
+    return _clean(await get_client().get_system_health())
+
+
+@mcp.tool()
+async def list_proxy_hosts() -> list[dict[str, Any]]:
+    return _clean(await get_client().list_proxy_hosts())
+
+
+@mcp.tool()
+async def get_proxy_host(host_id: int) -> dict[str, Any]:
+    return _clean(await get_client().get_proxy_host(host_id))
+
+
+@mcp.tool()
+async def list_certificates() -> list[dict[str, Any]]:
+    return _clean(await get_client().list_certificates())
+
+
+@mcp.tool()
+async def get_certificate(certificate_id: int) -> dict[str, Any]:
+    return _clean(await get_client().get_certificate(certificate_id))
+
+
+@mcp.tool()
+async def list_access_lists() -> list[dict[str, Any]]:
+    return _clean(await get_client().list_access_lists())
+
+
+@mcp.tool()
+async def get_access_list(access_list_id: int) -> dict[str, Any]:
+    return _clean(await get_client().get_access_list(access_list_id))
+
+
+@mcp.tool()
+async def list_audit_log() -> list[dict[str, Any]]:
+    return _clean(await get_client().list_audit_log())
+
+
+@mcp.tool()
+async def get_host_report() -> dict[str, Any]:
+    return _clean(await get_client().get_host_report())
+
+
+@mcp.tool()
+async def create_proxy_host(
+    domain_names: list[str], forward_host: str, forward_port: int,
+    confirm: bool = False, forward_scheme: str = "http", access_list_id: int | None = None,
+    certificate_id: int | None = None, ssl_forced: bool = False,
+    block_exploits: bool = True, allow_websocket_upgrade: bool = False,
+    http2_support: bool = False, hsts_enabled: bool = False, hsts_subdomains: bool = False,
+) -> dict[str, Any]:
+    _require_confirm(confirm)
+    client = get_client()
+    inventory = await client.list_proxy_hosts()
+    wanted = _normalized_domains(domain_names)
+    duplicates = sorted(wanted & set().union(*(_normalized_domains(h.domain_names) for h in inventory))) if inventory else []
+    if duplicates:
+        raise ValueError(f"Domain already configured: {', '.join(duplicates)}")
+    args = _host_kwargs(domain_names=domain_names, forward_host=forward_host, forward_port=forward_port,
+        forward_scheme=forward_scheme, access_list_id=access_list_id, certificate_id=certificate_id,
+        ssl_forced=ssl_forced, block_exploits=block_exploits,
+        allow_websocket_upgrade=allow_websocket_upgrade, http2_support=http2_support,
+        hsts_enabled=hsts_enabled, hsts_subdomains=hsts_subdomains)
+    record = _record("create_proxy_host", args, inventory)
+    created = await client.create_proxy_host(ProxyHost(**args))
+    if created.id is None:
+        raise RuntimeError("NPM create response did not include a proxy host id")
+    verified = await client.get_proxy_host(created.id)
+    return {"proxy_host": _clean(verified), "operation_record": record}
+
+
+@mcp.tool()
+async def update_proxy_host(host_id: int, confirm: bool = False, domain_names: list[str] | None = None,
+    forward_scheme: str | None = None, forward_host: str | None = None,
+    forward_port: int | None = None, access_list_id: int | None = None,
+    certificate_id: int | None = None, ssl_forced: bool | None = None,
+    block_exploits: bool | None = None, allow_websocket_upgrade: bool | None = None,
+    http2_support: bool | None = None, hsts_enabled: bool | None = None,
+    hsts_subdomains: bool | None = None) -> dict[str, Any]:
+    _require_confirm(confirm)
+    client = get_client()
+    current = await client.get_proxy_host(host_id)
+    if domain_names is not None:
+        wanted = _normalized_domains(domain_names)
+        inventory = await client.list_proxy_hosts()
+        other_domains = set().union(
+            *(
+                _normalized_domains(host.domain_names)
+                for host in inventory
+                if host.id != host_id
+            )
+        ) if inventory else set()
+        duplicates = sorted(wanted & other_domains)
+        if duplicates:
+            raise ValueError(f"Domain already configured: {', '.join(duplicates)}")
+    changes = _host_kwargs(domain_names=domain_names, forward_scheme=forward_scheme,
+        forward_host=forward_host, forward_port=forward_port, access_list_id=access_list_id,
+        certificate_id=certificate_id, ssl_forced=ssl_forced, block_exploits=block_exploits,
+        allow_websocket_upgrade=allow_websocket_upgrade, http2_support=http2_support,
+        hsts_enabled=hsts_enabled, hsts_subdomains=hsts_subdomains)
+    record = _record("update_proxy_host", {"host_id": host_id, **changes}, current)
+    # NPM's PUT endpoint expects a complete host. Preserve any existing advanced_config
+    # byte-for-byte, but never accept it as MCP input; clearing it here would silently break
+    # hosts configured through NPM. NPM uses integer 0 (not null) to detach certificate and
+    # access-list associations, and _host_kwargs intentionally preserves 0 values.
+    data = current.model_dump()
+    data.update(changes)
+    await client.update_proxy_host(host_id, ProxyHost(**data))
+    return {"proxy_host": _clean(await client.get_proxy_host(host_id)), "operation_record": record}
+
+
+async def _toggle(host_id: int, confirm: bool, operation: str) -> dict[str, Any]:
+    _require_confirm(confirm)
+    client = get_client()
+    current = await client.get_proxy_host(host_id)
+    record = _record(operation, {"host_id": host_id}, current)
+    await getattr(client, operation)(host_id)
+    return {"proxy_host": _clean(await client.get_proxy_host(host_id)), "operation_record": record}
+
+
+@mcp.tool()
+async def enable_proxy_host(host_id: int, confirm: bool = False) -> dict[str, Any]:
+    return await _toggle(host_id, confirm, "enable_proxy_host")
+
+
+@mcp.tool()
+async def disable_proxy_host(host_id: int, confirm: bool = False) -> dict[str, Any]:
+    return await _toggle(host_id, confirm, "disable_proxy_host")
+
+
+def main() -> None:
+    settings = runtime_settings()
+    if settings.transport == "stdio":
+        try:
+            mcp.run(transport="stdio")
+        finally:
+            asyncio.run(close_client())
+        return
+    http_app = mcp.streamable_http_app()
+    original_lifespan = http_app.router.lifespan_context
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            async with original_lifespan(app):
+                yield
+        finally:
+            await close_client()
+    http_app.router.lifespan_context = lifespan
+    uvicorn.run(http_app, host=settings.host, port=settings.port)
 
 
 if __name__ == "__main__":

@@ -1,16 +1,16 @@
 """Nginx Proxy Manager MCP Server."""
 
 from .client import (
+    NPMAuthenticationError,
     NPMClient,
     NPMClientError,
     NPMConfigError,
-    NPMAuthenticationError,
     NPMNetworkError,
     create_client_from_env,
 )
-from .models import ProxyHost, Certificate, AccessList, NPMConfig
+from .models import AccessList, Certificate, NPMConfig, ProxyHost
 
-__version__ = "0.1.0"
+__version__ = "2.15.1+blueforce.1"
 
 __all__ = [
     "NPMClient",

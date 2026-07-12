@@ -1,9 +1,16 @@
 """Tests for data models."""
 
-import pytest
 from npm_mcp.models import (
-    ProxyHost, Certificate, AccessList, NPMConfig,
-    RedirectionHost, Stream, DeadHost, User, Setting, AuditLogEntry,
+    AccessList,
+    AuditLogEntry,
+    Certificate,
+    DeadHost,
+    NPMConfig,
+    ProxyHost,
+    RedirectionHost,
+    Setting,
+    Stream,
+    User,
 )
 
 

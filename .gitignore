@@ -7,3 +7,10 @@ __pycache__/
 dist/
 build/
 .venv/
+compose.override.yaml
+compose.override.yml
+compose.*.override.yaml
+compose.*.override.yml
+.env
+.env.*
+!.env.example
