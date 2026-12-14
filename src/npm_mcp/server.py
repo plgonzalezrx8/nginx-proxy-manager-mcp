@@ -12,11 +12,12 @@ from typing import Any
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
+from pydantic import StrictBool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .client import NPMClient, create_client_from_env
-from .models import ProxyHost
+from .client import NPMClient, create_client_from_env, host_report_summary
+from .models import ProxyHost, validate_proxy_host_write
 
 TOOL_ALLOWLIST = {
     "get_system_health", "list_proxy_hosts", "get_proxy_host",
@@ -27,6 +28,10 @@ TOOL_ALLOWLIST = {
 }
 REDACTED = "[REDACTED]"
 _SENSITIVE = re.compile(r"password|secret|token|credential|authorization", re.I)
+# Key material can also arrive as a plain string value, where a key-name match never
+# applies. Scrubbing the PEM envelope itself closes that path for every output, including
+# operation records, without touching unrelated tools' field contracts.
+_PEM_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.S)
 _client: NPMClient | None = None
 
 
@@ -52,13 +57,29 @@ def runtime_settings() -> RuntimeSettings:
     return RuntimeSettings(transport, os.getenv("NPM_MCP_HOST", "127.0.0.1"), port, path)
 
 
+def _boundary_projection(value: Any) -> Any:
+    """Return a model's closed boundary projection when it defines one."""
+    projection = getattr(value, "safe_summary", None)
+    return projection() if callable(projection) else value
+
+
 def redact(value: Any) -> Any:
+    """Project, then redact, a value on its way out of the process.
+
+    Models that can carry an upstream metadata payload define ``safe_summary()``; that
+    allowlisted projection runs first so the payload is never serialized at all. Recursive
+    key redaction remains the second layer for free-form fields, and PEM blocks are scrubbed
+    from string values because a key-name match cannot reach inside a string.
+    """
+    value = _boundary_projection(value)
     if hasattr(value, "model_dump"):
         value = value.model_dump()
     if isinstance(value, dict):
         return {str(k): REDACTED if _SENSITIVE.search(str(k)) else redact(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact(v) for v in value]
+    if isinstance(value, str):
+        return _PEM_BLOCK.sub(REDACTED, value)
     return value
 
 
@@ -173,31 +194,38 @@ async def list_audit_log() -> list[dict[str, Any]]:
 
 @mcp.tool()
 async def get_host_report() -> dict[str, Any]:
-    return _clean(await get_client().get_host_report())
+    # Re-applied here as well as in the client: the report is an untyped object, so the
+    # finite count contract must not depend on a single projection point.
+    return _clean(host_report_summary(await get_client().get_host_report()))
 
 
 @mcp.tool()
 async def create_proxy_host(
     domain_names: list[str], forward_host: str, forward_port: int,
-    confirm: bool = False, forward_scheme: str = "http", access_list_id: int | None = None,
+    confirm: StrictBool = False, forward_scheme: str = "http", access_list_id: int | None = None,
     certificate_id: int | None = None, ssl_forced: bool = False,
     block_exploits: bool = True, allow_websocket_upgrade: bool = False,
     http2_support: bool = False, hsts_enabled: bool = False, hsts_subdomains: bool = False,
 ) -> dict[str, Any]:
     _require_confirm(confirm)
     client = get_client()
-    inventory = await client.list_proxy_hosts()
-    wanted = _normalized_domains(domain_names)
-    duplicates = sorted(wanted & set().union(*(_normalized_domains(h.domain_names) for h in inventory))) if inventory else []
-    if duplicates:
-        raise ValueError(f"Domain already configured: {', '.join(duplicates)}")
+    # Confirmation is checked above, before any network call. The version is observed
+    # freshly for this write: a prior get_system_health result is not reused.
+    version = await client.observe_authenticated_version()
     args = _host_kwargs(domain_names=domain_names, forward_host=forward_host, forward_port=forward_port,
         forward_scheme=forward_scheme, access_list_id=access_list_id, certificate_id=certificate_id,
         ssl_forced=ssl_forced, block_exploits=block_exploits,
         allow_websocket_upgrade=allow_websocket_upgrade, http2_support=http2_support,
         hsts_enabled=hsts_enabled, hsts_subdomains=hsts_subdomains)
+    host = ProxyHost(**args)
+    validate_proxy_host_write(host, version)
+    inventory = await client.list_proxy_hosts()
+    wanted = _normalized_domains(domain_names)
+    duplicates = sorted(wanted & set().union(*(_normalized_domains(h.domain_names) for h in inventory))) if inventory else []
+    if duplicates:
+        raise ValueError(f"Domain already configured: {', '.join(duplicates)}")
     record = _record("create_proxy_host", args, inventory)
-    created = await client.create_proxy_host(ProxyHost(**args))
+    created = await client.create_proxy_host(host)
     if created.id is None:
         raise RuntimeError("NPM create response did not include a proxy host id")
     verified = await client.get_proxy_host(created.id)
@@ -205,7 +233,7 @@ async def create_proxy_host(
 
 
 @mcp.tool()
-async def update_proxy_host(host_id: int, confirm: bool = False, domain_names: list[str] | None = None,
+async def update_proxy_host(host_id: int, confirm: StrictBool = False, domain_names: list[str] | None = None,
     forward_scheme: str | None = None, forward_host: str | None = None,
     forward_port: int | None = None, access_list_id: int | None = None,
     certificate_id: int | None = None, ssl_forced: bool | None = None,
@@ -215,6 +243,22 @@ async def update_proxy_host(host_id: int, confirm: bool = False, domain_names: l
     _require_confirm(confirm)
     client = get_client()
     current = await client.get_proxy_host(host_id)
+    # Fresh authenticated observation for this write; never a cached health result.
+    version = await client.observe_authenticated_version()
+    changes = _host_kwargs(domain_names=domain_names, forward_scheme=forward_scheme,
+        forward_host=forward_host, forward_port=forward_port, access_list_id=access_list_id,
+        certificate_id=certificate_id, ssl_forced=ssl_forced, block_exploits=block_exploits,
+        allow_websocket_upgrade=allow_websocket_upgrade, http2_support=http2_support,
+        hsts_enabled=hsts_enabled, hsts_subdomains=hsts_subdomains)
+    # NPM's PUT endpoint expects a complete host. Preserve any existing advanced_config
+    # byte-for-byte, but never accept it as MCP input; clearing it here would silently break
+    # hosts configured through NPM. NPM uses integer 0 (not null) to detach certificate and
+    # access-list associations, and _host_kwargs intentionally preserves 0 values.
+    # model_dump_for_put also carries location id/forward_path/advanced_config invisibly.
+    data = current.model_dump_for_put()
+    data.update(changes)
+    merged = ProxyHost(**data)
+    validate_proxy_host_write(merged, version, source=current)
     if domain_names is not None:
         wanted = _normalized_domains(domain_names)
         inventory = await client.list_proxy_hosts()
@@ -228,19 +272,8 @@ async def update_proxy_host(host_id: int, confirm: bool = False, domain_names: l
         duplicates = sorted(wanted & other_domains)
         if duplicates:
             raise ValueError(f"Domain already configured: {', '.join(duplicates)}")
-    changes = _host_kwargs(domain_names=domain_names, forward_scheme=forward_scheme,
-        forward_host=forward_host, forward_port=forward_port, access_list_id=access_list_id,
-        certificate_id=certificate_id, ssl_forced=ssl_forced, block_exploits=block_exploits,
-        allow_websocket_upgrade=allow_websocket_upgrade, http2_support=http2_support,
-        hsts_enabled=hsts_enabled, hsts_subdomains=hsts_subdomains)
     record = _record("update_proxy_host", {"host_id": host_id, **changes}, current)
-    # NPM's PUT endpoint expects a complete host. Preserve any existing advanced_config
-    # byte-for-byte, but never accept it as MCP input; clearing it here would silently break
-    # hosts configured through NPM. NPM uses integer 0 (not null) to detach certificate and
-    # access-list associations, and _host_kwargs intentionally preserves 0 values.
-    data = current.model_dump()
-    data.update(changes)
-    await client.update_proxy_host(host_id, ProxyHost(**data))
+    await client.update_proxy_host(host_id, merged)
     return {"proxy_host": _clean(await client.get_proxy_host(host_id)), "operation_record": record}
 
 
@@ -248,18 +281,20 @@ async def _toggle(host_id: int, confirm: bool, operation: str) -> dict[str, Any]
     _require_confirm(confirm)
     client = get_client()
     current = await client.get_proxy_host(host_id)
+    # Fresh authenticated observation for this write; unknown versions fail closed.
+    await client.observe_authenticated_version()
     record = _record(operation, {"host_id": host_id}, current)
     await getattr(client, operation)(host_id)
     return {"proxy_host": _clean(await client.get_proxy_host(host_id)), "operation_record": record}
 
 
 @mcp.tool()
-async def enable_proxy_host(host_id: int, confirm: bool = False) -> dict[str, Any]:
+async def enable_proxy_host(host_id: int, confirm: StrictBool = False) -> dict[str, Any]:
     return await _toggle(host_id, confirm, "enable_proxy_host")
 
 
 @mcp.tool()
-async def disable_proxy_host(host_id: int, confirm: bool = False) -> dict[str, Any]:
+async def disable_proxy_host(host_id: int, confirm: StrictBool = False) -> dict[str, Any]:
     return await _toggle(host_id, confirm, "disable_proxy_host")
 
 

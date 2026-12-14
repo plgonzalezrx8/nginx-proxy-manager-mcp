@@ -1,6 +1,6 @@
 [project]
 name = "nginx-proxy-manager-mcp"
-version = "2.15.1+blueforce.1"
+version = "2.17.1+blueforce.1"
 description = "MCP server for managing Nginx Proxy Manager instances"
 readme = "README.md"
 requires-python = ">=3.10"

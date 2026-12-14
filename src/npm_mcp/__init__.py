@@ -10,7 +10,7 @@ from .client import (
 )
 from .models import AccessList, Certificate, NPMConfig, ProxyHost
 
-__version__ = "2.15.1+blueforce.1"
+__version__ = "2.17.1+blueforce.1"
 
 __all__ = [
     "NPMClient",
