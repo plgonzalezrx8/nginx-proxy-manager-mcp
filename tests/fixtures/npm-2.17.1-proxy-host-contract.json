@@ -1,0 +1,87 @@
+{
+  "_source": {
+    "npm_version": "2.17.1",
+    "openapi": "3.1.0",
+    "upstream_tag": "v2.17.1",
+    "schema_url": "/api/schema",
+    "schema_sha256": "94143da2aad595c110c6c2fec672a067c07544b2662da7c457059f0bf7cd27d6",
+    "retrieval": "anonymous GET only, 2026-12-14"
+  },
+  "proxy_host_write_properties": [
+    "access_list_id",
+    "advanced_config",
+    "allow_websocket_upgrade",
+    "block_exploits",
+    "caching_enabled",
+    "certificate_id",
+    "domain_names",
+    "enabled",
+    "forward_host",
+    "forward_port",
+    "forward_scheme",
+    "hsts_enabled",
+    "hsts_subdomains",
+    "http2_support",
+    "locations",
+    "meta",
+    "ssl_forced",
+    "trust_forwarded_proto"
+  ],
+  "proxy_host_write_required": [
+    "domain_names",
+    "forward_host",
+    "forward_port",
+    "forward_scheme"
+  ],
+  "proxy_host_write_additional_properties": false,
+  "proxy_host_location_properties": [
+    "access_list_id",
+    "advanced_config",
+    "forward_host",
+    "forward_path",
+    "forward_port",
+    "forward_scheme",
+    "id",
+    "path"
+  ],
+  "proxy_host_location_required": [
+    "forward_host",
+    "forward_port",
+    "forward_scheme",
+    "path"
+  ],
+  "proxy_host_location_additional_properties": false,
+  "proxy_host_response_properties": [
+    "access_list",
+    "access_list_id",
+    "advanced_config",
+    "allow_websocket_upgrade",
+    "block_exploits",
+    "caching_enabled",
+    "certificate",
+    "certificate_id",
+    "created_on",
+    "domain_names",
+    "enabled",
+    "forward_host",
+    "forward_port",
+    "forward_scheme",
+    "hsts_enabled",
+    "hsts_subdomains",
+    "http2_support",
+    "id",
+    "locations",
+    "meta",
+    "modified_on",
+    "owner",
+    "owner_user_id",
+    "ssl_forced",
+    "trust_forwarded_proto"
+  ],
+  "patterns": {
+    "domain_names_item": "^[^&| @!#%^();:/\\\\}{=+?<>,~`'\"\\s\\p{Cc}]+$",
+    "forward_host": "^[^\\s\\p{Cc};{}\"'#\\\\$/]+(?:/[^\\s\\p{Cc};{}\"'#\\\\]*)?$",
+    "location_path": "^(?!(?:=|~\\*?|\\^~)$)(?:(?:=|~\\*?|\\^~) +)?(?:\"(?:[^\"\\\\\\p{Cc}]|\\\\[^\\p{Cc}])+\"|(?:[^\\s\\p{Cc};{}\"'#\\\\]|\\\\[^\\s\\p{Cc}])+)$",
+    "location_forward_path": "^[^\\s\\p{Cc};{}\"'#\\\\]*$"
+  }
+}

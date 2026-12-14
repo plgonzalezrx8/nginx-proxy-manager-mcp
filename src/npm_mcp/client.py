@@ -5,12 +5,17 @@ import re
 from urllib.parse import urlsplit
 
 import httpx
+from pydantic import BaseModel, ValidationError
 
 from .models import (
+    HOST_REPORT_COUNT_KEYS,
     AccessList,
     AuditLogEntry,
+    AuditLogSummary,
     Certificate,
+    CertificateSummary,
     DeadHost,
+    HostReportSummary,
     NPMConfig,
     ProxyHost,
     RedirectionHost,
@@ -49,6 +54,11 @@ def _validate_int_id(value, name: str) -> int:
 
 _SETTING_ID_PATTERN = re.compile(r"^[a-z0-9\-]{1,64}$")
 
+# Exact NPM releases this allowlist is verified against. Anything else fails closed:
+# upstream changes have silently altered proxy-host PUT semantics before, so an
+# unreviewed version must not be treated as compatible.
+SUPPORTED_NPM_VERSIONS: tuple[str, ...] = ("2.15.1", "2.16.0", "2.17.1")
+
 
 def _validate_setting_id(value) -> str:
     """Validate setting_id is a safe alphanumeric-dash string."""
@@ -56,6 +66,44 @@ def _validate_setting_id(value) -> str:
     if not _SETTING_ID_PATTERN.match(s):
         raise ValueError(f"setting_id must match [a-z0-9-]{{1,64}}, got: {s!r}")
     return s
+
+
+def _parse_row(model: type[BaseModel], row: object, what: str) -> BaseModel:
+    """Parse one upstream row, failing closed without echoing its values.
+
+    Pydantic's ``ValidationError`` text quotes the offending input value, and this layer
+    forwards exception text to MCP callers. A closed message keeps upstream payload data
+    out of error output for a malformed or drifted response.
+    """
+    try:
+        return model(**row)
+    except ValidationError:
+        raise NPMNetworkError(f"{what} response did not match the expected schema") from None
+
+
+def host_report_summary(raw: object) -> dict[str, int]:
+    """Reduce ``/api/reports/hosts`` to its finite count contract.
+
+    The upstream object is untyped, so only known non-negative integer counts are
+    projected; unknown keys and any other value type are never passed through. A payload
+    with no recognized count field is a contract failure, not an empty success. The server
+    boundary re-applies this projection, so the finite contract does not depend on the
+    client alone. Calling it on an already-projected dict is a no-op.
+    """
+    if not isinstance(raw, dict):
+        raise NPMNetworkError("Host report response was not a JSON object")
+    counts = {key: raw[key] for key in HOST_REPORT_COUNT_KEYS if key in raw}
+    if not counts:
+        raise NPMNetworkError(
+            "Host report response did not include any of the expected count fields"
+        )
+    for key, value in counts.items():
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise NPMNetworkError(
+                f"Host report field {key!r} was not a non-negative integer"
+            )
+    projected = HostReportSummary(**counts).model_dump()
+    return {key: projected[key] for key in HOST_REPORT_COUNT_KEYS if key in counts}
 
 
 class NPMClient:
@@ -79,28 +127,64 @@ class NPMClient:
         if parsed.username is not None or parsed.password is not None:
             raise NPMConfigError("NPM_URL must not contain embedded credentials")
 
-    async def get_system_health(self) -> dict:
-        response = await self._request("GET", "/api/")
-        data = response.json()
-        version = data.get("version") or data.get("data", {}).get("version")
-        if not version:
-            raise NPMNetworkError("Authenticated NPM API response did not include a version")
-        if isinstance(version, dict):
-            try:
-                observed = ".".join(str(version[key]) for key in ("major", "minor", "revision"))
-            except KeyError as exc:
-                raise NPMNetworkError("NPM API returned an incomplete version object") from exc
-        else:
-            observed = str(version)
-        if observed != "2.15.1":
+    @staticmethod
+    def _observed_version(data: object) -> str:
+        """Return the exact supported version, failing closed on drift.
+
+        Only a dotted string or a complete integer object is accepted. The observed
+        value is checked against the exact allowlist before it can be used to select
+        write-validation rules.
+        """
+        if not isinstance(data, dict):
             raise NPMNetworkError(
-                f"Expected NPM 2.15.1 but authenticated API reported {observed}"
+                "Authenticated NPM API response did not include a version"
             )
+        version = data.get("version")
+        if version is None:
+            nested = data.get("data")
+            if isinstance(nested, dict):
+                version = nested.get("version")
+        if version is None:
+            raise NPMNetworkError(
+                "Authenticated NPM API response did not include a version"
+            )
+        if isinstance(version, dict):
+            parts = []
+            for key in ("major", "minor", "revision"):
+                value = version.get(key)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise NPMNetworkError(
+                        "NPM API returned an incomplete version object"
+                    )
+                parts.append(str(value))
+            observed = ".".join(parts)
+        elif isinstance(version, str):
+            observed = version
+        else:
+            raise NPMNetworkError("NPM API returned an unsupported version value")
+        if observed not in SUPPORTED_NPM_VERSIONS:
+            raise NPMNetworkError(
+                f"Unsupported NPM version: authenticated API reported {observed}; "
+                f"supported versions are {', '.join(SUPPORTED_NPM_VERSIONS)}"
+            )
+        return observed
+
+    async def observe_authenticated_version(self) -> str:
+        """Make a fresh authenticated ``GET /api/`` version observation.
+
+        Writes call this immediately before deciding whether 2.17.1 rules apply. It is
+        deliberately not cached and does not reuse a previous ``get_system_health``.
+        """
+        response = await self._request("GET", "/api/")
+        return self._observed_version(response.json())
+
+    async def get_system_health(self) -> dict:
+        observed = await self.observe_authenticated_version()
         return {
             "status": "ok",
             "authenticated": True,
             "version": observed,
-            "target_version": "2.15.1",
+            "target_version": observed,
         }
 
     async def _get_token(self) -> str:
@@ -153,7 +237,14 @@ class NPMClient:
                 **kwargs,
             )
 
-            if response.status_code == 401 and retry_auth:
+            # A mutation must never be replayed: a 401 does not prove the request was
+            # not applied (a proxy or upstream could have processed it before failing),
+            # and duplicate proxy-host writes are not idempotent. Only reads retry.
+            if (
+                response.status_code == 401
+                and retry_auth
+                and method.upper() in {"GET", "HEAD"}
+            ):
                 self._token = None
                 return await self._request(method, path, retry_auth=False, **kwargs)
 
@@ -170,31 +261,36 @@ class NPMClient:
         except httpx.TimeoutException as e:
             raise NPMNetworkError("Request to NPM timed out") from e
 
+    # Proxy hosts deliberately return the full parse model: `update_proxy_host` re-serializes
+    # the current host for NPM's full-object PUT, so upstream's `meta` payload must survive
+    # this layer. The server boundary projects it out of tool output and operation records.
     async def list_proxy_hosts(self) -> list[ProxyHost]:
         response = await self._request("GET", "/api/nginx/proxy-hosts")
-        return [ProxyHost(**host) for host in response.json()]
+        return [_parse_row(ProxyHost, row, "Proxy host") for row in response.json()]
 
     async def get_proxy_host(self, host_id: int) -> ProxyHost:
         host_id = _validate_int_id(host_id, "host_id")
         response = await self._request("GET", f"/api/nginx/proxy-hosts/{host_id}")
-        return ProxyHost(**response.json())
+        return _parse_row(ProxyHost, response.json(), "Proxy host")
 
     async def create_proxy_host(self, host: ProxyHost) -> ProxyHost:
         response = await self._request(
             "POST",
             "/api/nginx/proxy-hosts",
-            json=host.model_dump(exclude_none=True, exclude={"id", "created_on", "modified_on"}),
+            json=host.model_dump_for_put(exclude={"id", "created_on", "modified_on"}),
         )
-        return ProxyHost(**response.json())
+        return _parse_row(ProxyHost, response.json(), "Proxy host")
 
     async def update_proxy_host(self, host_id: int, host: ProxyHost) -> ProxyHost:
         host_id = _validate_int_id(host_id, "host_id")
         response = await self._request(
             "PUT",
             f"/api/nginx/proxy-hosts/{host_id}",
-            json=host.model_dump(exclude_none=True, exclude={"id", "created_on", "modified_on", "owner_user_id"}),
+            json=host.model_dump_for_put(
+                exclude={"id", "created_on", "modified_on", "owner_user_id"}
+            ),
         )
-        return ProxyHost(**response.json())
+        return _parse_row(ProxyHost, response.json(), "Proxy host")
 
     async def delete_proxy_host(self, host_id: int) -> None:
         host_id = _validate_int_id(host_id, "host_id")
@@ -208,31 +304,43 @@ class NPMClient:
         host_id = _validate_int_id(host_id, "host_id")
         await self._request("POST", f"/api/nginx/proxy-hosts/{host_id}/disable")
 
-    async def list_certificates(self) -> list[Certificate]:
-        response = await self._request("GET", "/api/nginx/certificates")
-        return [Certificate(**cert) for cert in response.json()]
+    async def list_certificates(self) -> list[CertificateSummary]:
+        """Certificate summaries only.
 
-    async def request_certificate(self, cert: Certificate) -> Certificate:
+        ``Certificate.meta`` holds the chain, the private key and the DNS-challenge
+        values upstream. The row is validated first, then projected, so the metadata
+        payload never leaves this method. Every row and its order is preserved.
+        """
+        response = await self._request("GET", "/api/nginx/certificates")
+        return [
+            _parse_row(Certificate, row, "Certificate").safe_summary()
+            for row in response.json()
+        ]
+
+    # Certificate creation and renewal are not part of the exposed tool allowlist, but they
+    # return the same upstream object, so they project to the same summary to keep a future
+    # allowlist change from reintroducing the metadata payload.
+    async def request_certificate(self, cert: Certificate) -> CertificateSummary:
         response = await self._request(
             "POST",
             "/api/nginx/certificates",
             json=cert.model_dump(exclude_none=True, exclude={"id", "created_on", "modified_on"}),
         )
-        return Certificate(**response.json())
+        return _parse_row(Certificate, response.json(), "Certificate").safe_summary()
 
-    async def get_certificate(self, cert_id: int) -> Certificate:
+    async def get_certificate(self, cert_id: int) -> CertificateSummary:
         cert_id = _validate_int_id(cert_id, "certificate_id")
         response = await self._request("GET", f"/api/nginx/certificates/{cert_id}")
-        return Certificate(**response.json())
+        return _parse_row(Certificate, response.json(), "Certificate").safe_summary()
 
     async def delete_certificate(self, cert_id: int) -> None:
         cert_id = _validate_int_id(cert_id, "certificate_id")
         await self._request("DELETE", f"/api/nginx/certificates/{cert_id}")
 
-    async def renew_certificate(self, cert_id: int) -> Certificate:
+    async def renew_certificate(self, cert_id: int) -> CertificateSummary:
         cert_id = _validate_int_id(cert_id, "certificate_id")
         response = await self._request("POST", f"/api/nginx/certificates/{cert_id}/renew")
-        return Certificate(**response.json())
+        return _parse_row(Certificate, response.json(), "Certificate").safe_summary()
 
     async def list_dns_providers(self) -> list[dict]:
         response = await self._request("GET", "/api/nginx/certificates/dns-providers")
@@ -427,13 +535,22 @@ class NPMClient:
         )
         return Setting(**response.json())
 
-    async def list_audit_log(self) -> list[AuditLogEntry]:
-        response = await self._request("GET", "/api/audit-log")
-        return [AuditLogEntry(**e) for e in response.json()]
+    async def list_audit_log(self) -> list[AuditLogSummary]:
+        """Audit rows projected to their finite field contract.
 
-    async def get_host_report(self) -> dict:
+        ``AuditLogEntry.meta`` is untyped upstream storage, so each row is validated and
+        then projected; every row and its order is preserved.
+        """
+        response = await self._request("GET", "/api/audit-log")
+        return [
+            _parse_row(AuditLogEntry, row, "Audit log").safe_summary()
+            for row in response.json()
+        ]
+
+    async def get_host_report(self) -> dict[str, int]:
+        """Finite host counts; see :func:`host_report_summary`."""
         response = await self._request("GET", "/api/reports/hosts")
-        return response.json()
+        return host_report_summary(response.json())
 
     async def close(self):
         await self._client.aclose()

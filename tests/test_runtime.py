@@ -30,7 +30,7 @@ async def test_system_health_requires_target_version(httpx_mock):
     client = NPMClient(NPMConfig(url="http://npm.local", email="admin@example.com", password="secret"))
     httpx_mock.add_response(method="POST", url="http://npm.local/api/tokens", json={"token": "jwt"})
     httpx_mock.add_response(method="GET", url="http://npm.local/api/", json={"version": "2.14.0"})
-    with pytest.raises(NPMNetworkError, match="Expected NPM 2.15.1"):
+    with pytest.raises(NPMNetworkError, match="Unsupported NPM version"):
         await client.get_system_health()
     await client.close()
 
